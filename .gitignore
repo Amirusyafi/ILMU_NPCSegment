@@ -1,0 +1,16 @@
+# Patient data - never commit (privacy + size)
+CHUM-001/
+*.nii
+*.nii.gz
+*.npy
+
+# Large generated meshes
+*.stl
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+Thumbs.db
+.DS_Store
