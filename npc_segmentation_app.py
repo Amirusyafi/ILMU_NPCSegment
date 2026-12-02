@@ -8,6 +8,8 @@ Plug your model in at run_inference(). Everything else (loading, viewing,
 overlay, metrics, export) is already wired to it.
 """
 import ctypes
+import json
+import os
 import sys
 import time
 
@@ -39,6 +41,43 @@ WL_PRESETS = [
     ("Wide / survey", 1.00, 0.50),
     ("Bright structures", 0.40, 0.75),
 ]
+
+# ----------------------------------------------------------------------------
+# Persisted settings (Settings page writes here, run_inference reads from it)
+# ----------------------------------------------------------------------------
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
+CASES_DIR = os.path.join(APP_DIR, "cases")
+
+DEFAULT_SETTINGS = {
+    "pet_uptake_threshold": 0.42,   # fraction of scan max (41-42% SUVmax rule)
+    "exclude_dominant_mass": True,  # drop the brain on head/neck PET
+    "ct_bone_threshold": 0.92,      # normalised HU cutoff for the skeleton
+    "min_focus_voxels": 120,        # reject speckle below this size
+    "overlay_opacity": 55,          # %
+}
+
+
+def load_settings():
+    s = dict(DEFAULT_SETTINGS)
+    try:
+        with open(SETTINGS_PATH) as f:
+            s.update({k: v for k, v in json.load(f).items() if k in s})
+    except Exception:
+        pass
+    return s
+
+
+def save_settings(s):
+    try:
+        with open(SETTINGS_PATH, "w") as f:
+            json.dump(s, f, indent=2)
+    except Exception:
+        pass
+
+
+SETTINGS = load_settings()
+_MODEL_WS = None  # Workspace currently running inference (for _model_inference)
 
 QSS = f"""
 QWidget {{ background: transparent; color: {TEXT};
@@ -138,18 +177,124 @@ def make_demo_volume():
 
 def run_inference(volume, progress):
     """
-    >>> REPLACE THIS with your model (nnU-Net, MONAI, your own PyTorch net...).
+    Tumour segmentation entry point.
+
+    If a trained model checkpoint exists (npc_unet.pt, produced by
+    train_model.py), runs a real 3D U-Net (CT+PET -> tumour mask) with
+    sliding-window inference on CUDA/CPU. Otherwise falls back to the
+    modality-aware intensity heuristic below so the app always works.
+
     volume: float32 array (Z, Y, X) scaled to 0..1
     progress: callable taking an int 0..100
     returns: uint8 array, same shape, 1 = tumour
-
-    Placeholder detector, modality-aware:
-    - CT (air cavity inside the body): outlines the bony skeleton (skull/spine),
-      the high-HU "white part" of a CT.
-    - PET / MR: 42%-of-max threshold + connected components, then DROPS the
-      dominant brain component (huge uptake mass in the head) and keeps the
-      remaining foci — approximating a metabolic-tumour-volume delineation.
     """
+    ckpt = os.path.join(APP_DIR, "npc_unet_multi.pt")   # binary multi-patient model
+    if not os.path.isfile(ckpt):
+        ckpt = os.path.join(APP_DIR, "npc_unet.pt")     # legacy single-patient model
+    if os.path.isfile(ckpt):
+        try:
+            return _model_inference(volume, ckpt, progress)
+        except Exception as exc:  # model failed -> heuristic fallback
+            print("model inference failed, falling back to heuristic:", exc)
+
+    return _heuristic_inference(volume, progress)
+
+
+def _model_inference(volume, ckpt_path, progress):
+    """3D U-Net on a 2-channel CT+PET input, sliding window over the volume.
+    Expects the caller (Workspace) to hold _norm_lo/_norm_hi (raw display
+    percentile bounds) and _modality ('ct'/'pt') from load time."""
+    import torch
+
+    import train_model as tm
+
+    ws = _MODEL_WS  # set by Workspace.run() just before the worker starts
+    progress(5)
+    import nibabel as nib
+
+    state = torch.load(ckpt_path, map_location=tm.DEVICE, weights_only=True)
+    model = tm.UNet3D()
+    model.load_state_dict(state["state_dict"])
+    model.to(tm.DEVICE).eval()
+
+    lo, hi = ws._norm_lo, ws._norm_hi
+    raw = volume * (hi - lo) + lo              # display volume -> raw units
+
+    # the model expects both channels; auto-pair the sibling scan when present.
+    # IMPORTANT: always reload the RAW scan of the opened file (display volume
+    # went through percentile normalisation which distorts model inputs).
+    sib_raw = None
+    modality = None
+    path = getattr(ws, "scan_path", "") or ""
+    up = path.upper()
+    try:
+        own = np.asarray(nib.load(path).dataobj, np.float32).transpose(2, 1, 0)
+        if own.shape == volume.shape:
+            raw = own                                   # true raw values
+        if "__CT" in up or "_CT_" in up:
+            sib = path.replace("__CT", "__PT").replace("_CT_", "_PT_")
+            sib_raw = np.asarray(nib.load(sib).dataobj, np.float32).transpose(2, 1, 0)
+            modality = "ct"
+        elif "__PT" in up or "_PT_" in up:
+            sib = path.replace("__PT", "__CT").replace("_PT_", "_CT_")
+            sib_raw = np.asarray(nib.load(sib).dataobj, np.float32).transpose(2, 1, 0)
+            modality = "pt"
+    except Exception:
+        sib_raw = None
+    if modality is None:
+        modality = ws._modality
+
+    if modality == "ct":
+        ct = np.clip(raw, -1024, 1000) / 1000.0            # model's CT norm
+        if sib_raw is not None:                            # sibling PET in SUV
+            pt = np.clip(sib_raw, 0, 20) / 20.0
+        else:
+            pt = np.zeros_like(ct)
+    else:
+        pt = np.clip(raw, 0, 20) / 20.0                    # model's PET norm
+        if sib_raw is not None:                            # sibling CT in HU
+            ct = np.clip(sib_raw, -1024, 1000) / 1000.0
+        else:
+            ct = np.zeros_like(pt)
+    vol2 = np.stack([ct.astype(np.float32), pt.astype(np.float32)])
+
+    progress(15)
+    prob = tm.predict_probabilities(model, vol2, patch=tuple(state.get("patch", tm.PATCH)))
+    progress(80)
+
+    # checkpoint type: binary multi-patient (classes=1) -> direct threshold;
+    # legacy single-patient (no classes key) -> atlas-guided filter
+    if int(state.get("classes", 0)) == 1:
+        from scipy import ndimage as ndi
+        m = prob > 0.7
+        lab, n = ndi.label(m)
+        if n:
+            szs = ndi.sum(m, lab, range(1, n + 1))
+            m = np.isin(lab, 1 + np.nonzero(szs >= 100)[0])
+        progress(100)
+        return m.astype(np.uint8)
+
+    # legacy path: atlas-guided (reference segmentation filters U-Net blobs)
+    try:
+        from atlas_inference import atlas_guided_segmentation, load_atlas
+        atlas = load_atlas(volume.shape)
+        if atlas is not None:
+            sp_zyx = tuple(float(s) for s in getattr(ws, "spacing", (1, 1, 1)))
+            mask = atlas_guided_segmentation(prob, atlas, sp_zyx)
+            if mask.any():
+                progress(100)
+                return mask
+    except Exception as exc:
+        print("atlas-guided step skipped:", exc)
+
+    # fallback: plain U-Net thresholding
+    mask = (prob > 0.97).astype(np.uint8)
+    progress(100)
+    return mask
+
+
+def _heuristic_inference(volume, progress):
+    """Modality-aware intensity detector (no ML): the pre-AI fallback."""
     from scipy import ndimage as ndi
 
     for i in range(1, 11):
@@ -161,9 +306,9 @@ def run_inference(volume, progress):
     is_ct = bool(len(body) and ((body > 0.5) & (body < 0.7)).mean() > 0.3)
 
     if is_ct:  # bone-level threshold on normalised HU
-        m = volume > 0.92
+        m = volume > SETTINGS["ct_bone_threshold"]
     else:
-        m = volume > 0.42 * float(volume.max())
+        m = volume > SETTINGS["pet_uptake_threshold"] * float(volume.max())
     if not m.any():
         return np.zeros(volume.shape, np.uint8)
     m = ndi.binary_closing(m, iterations=2)
@@ -173,15 +318,15 @@ def run_inference(volume, progress):
     sizes = ndi.sum(m, lab, range(1, n + 1))
     order = np.argsort(sizes)[::-1]
 
-    if not is_ct and n > 1:
+    if not is_ct and n > 1 and SETTINGS["exclude_dominant_mass"]:
         # the largest component in a head/neck PET is cerebral uptake, not disease:
         # when it overwhelmingly dominates every other focus, drop it and keep
         # the remaining foci instead.
-        dominates = sizes[order[0]] > 10 * sizes[order[1]] and sizes[order[1]] >= 120
+        dominates = sizes[order[0]] > 10 * sizes[order[1]] and sizes[order[1]] >= SETTINGS["min_focus_voxels"]
         if dominates:
             order = order[1:]
 
-    min_vox = 120  # keep every real bright focus, reject speckle
+    min_vox = SETTINGS["min_focus_voxels"]  # keep every real bright focus, reject speckle
     out = np.zeros(volume.shape, np.uint8)
     for i in order:
         if sizes[i] >= min_vox:
@@ -769,6 +914,9 @@ class Workspace(QWidget):
         self.spacing = (1.0, 1.0, 1.0)
         self.worker = None
         self._mode = None
+        self.scan_path = ""
+        self._norm_lo, self._norm_hi = 0.0, 1.0
+        self._modality = "pt"
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 20, 24, 20)
@@ -822,6 +970,7 @@ class Workspace(QWidget):
                       SliceView("sagittal", "Sagittal")]
         for v in self.views:
             v.moved.connect(self.set_pos)
+            v.opacity = SETTINGS["overlay_opacity"] / 100.0
         self.view3d = Viewer3D()
 
         # side panel
@@ -1074,12 +1223,17 @@ class Workspace(QWidget):
             vol = np.clip((data - lo) / max(hi - lo, 1e-6), 0, 1).transpose(2, 1, 0)
             sp = tuple(float(z) for z in img.header.get_zooms()[:3])[::-1]
             self._show(np.ascontiguousarray(vol), sp, path.replace("\\", "/").split("/")[-1], img.affine)
+            self.scan_path = path
+            self._norm_lo, self._norm_hi = float(lo), float(hi)
+            self._modality = "ct" if "__CT" in path.upper() or "_CT_" in path.upper() else "pt"
         except ImportError:
             QMessageBox.warning(self, "nibabel missing", "Install it with:  pip install nibabel")
         except Exception as exc:
             QMessageBox.critical(self, "Could not open scan", str(exc))
 
     def run(self):
+        global _MODEL_WS
+        _MODEL_WS = self
         self.set_run_enabled(False)
         self.status.setText("Segmenting…")
         self.set_chip("PROCESSING", BUSY)
@@ -1090,6 +1244,12 @@ class Workspace(QWidget):
         self.worker.done.connect(self._finished)
         self.worker.failed.connect(self._failed)
         self.worker.start()
+        try:
+            win = self.window()
+            if hasattr(win, "_on_finished"):
+                self.worker.done.connect(win._on_finished)
+        except Exception:
+            pass
 
     def _failed(self, msg):
         self.set_run_enabled(True)
@@ -1170,6 +1330,214 @@ def placeholder(text):
     return w
 
 
+def page_header(title, sub):
+    box = QVBoxLayout()
+    box.setSpacing(2)
+    t = QLabel(title)
+    t.setObjectName("pageTitle")
+    s = QLabel(sub)
+    s.setObjectName("pageSub")
+    box.addWidget(t)
+    box.addWidget(s)
+    return box
+
+
+class CasesPage(QWidget):
+    """Saved segmentations: every run is stored under cases/ and reloadable."""
+    HEADERS = ("NAME", "SCAN", "DATE", "VOL CM³", "SLICES", "DIAM MM")
+
+    def __init__(self, workspace):
+        super().__init__()
+        self.setObjectName("page")
+        self.workspace = workspace
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(16)
+        root.addLayout(page_header("Cases", "SAVED SEGMENTATIONS // CLICK A ROW TO PREVIEW"))
+
+        self.grid = QGridLayout()
+        self.grid.setSpacing(0)
+        self.cards = QFrame()
+        self.cards.setObjectName("card")
+        self.cards.setLayout(self.grid)
+        root.addWidget(self.cards)
+        self.empty = QLabel("No saved cases yet. Run a segmentation in the Workspace — "
+                            "it is saved here automatically.")
+        self.empty.setObjectName("empty")
+        self.empty.setWordWrap(True)
+        root.addWidget(self.empty)
+        root.addStretch(1)
+        self._rows = []
+
+    def rows(self):
+        out = []
+        try:
+            for name in sorted(os.listdir(CASES_DIR), reverse=True):
+                meta = os.path.join(CASES_DIR, name, "case.json")
+                if os.path.isfile(meta):
+                    with open(meta) as f:
+                        out.append((name, json.load(f)))
+        except Exception:
+            pass
+        return out
+
+    def refresh(self):
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        data = self.rows()
+        self.empty.setVisible(not data)
+        self.cards.setVisible(bool(data))
+        for c, head in enumerate(self.HEADERS):
+            lbl = QLabel(head)
+            lbl.setObjectName("cardTitle")
+            f = lbl.font()
+            f.setLetterSpacing(QFont.AbsoluteSpacing, 1.5)
+            lbl.setFont(f)
+            self.grid.addWidget(lbl, 0, c, Qt.AlignLeft)
+        for r, (name, d) in enumerate(data, start=1):
+            vals = (name, d.get("scan", "?"), d.get("date", "?"),
+                    f"{d.get('vol_cm3', 0):.1f}", str(d.get("slices", 0)),
+                    f"{d.get('diam_mm', 0):.0f}")
+            for c, v in enumerate(vals):
+                btn = QPushButton(str(v))
+                btn.setObjectName("nav")
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setToolTip("Open this case in the Workspace")
+                btn.clicked.connect(lambda _=False, n=name: self.open_case(n))
+                self.grid.addWidget(btn, r, c, Qt.AlignLeft)
+            if r % 2:
+                for c in range(len(self.HEADERS)):
+                    w = self.grid.itemAtPosition(r, c).widget()
+                    w.setStyleSheet("background: rgba(34,211,238,0.05);")
+
+    def open_case(self, name):
+        try:
+            with open(os.path.join(CASES_DIR, name, "case.json")) as f:
+                d = json.load(f)
+            import nibabel as nib
+            img = nib.load(d["scan_path"])
+            data = np.asarray(img.get_fdata(), np.float32)
+            if data.ndim == 4:
+                data = data[..., 0]
+            lo, hi = np.percentile(data, (1, 99))
+            vol = np.clip((data - lo) / max(hi - lo, 1e-6), 0, 1).transpose(2, 1, 0)
+            sp = tuple(float(z) for z in img.header.get_zooms()[:3])[::-1]
+            self.workspace._show(np.ascontiguousarray(vol), sp, d.get("scan", name), img.affine)
+            mask = np.load(os.path.join(CASES_DIR, name, "mask.npy"))
+            self.workspace._finished(mask)
+            win = self.window()
+            for i in range(win.stack.count()):
+                if win.stack.widget(i) is win.findChild(QScrollArea).widget():
+                    win.stack.setCurrentIndex(i)
+        except Exception as exc:
+            QMessageBox.critical(self, "Could not open case", str(exc))
+
+
+class SettingsPage(QWidget):
+    """Detector + display defaults. Written to settings.json, used by the next run."""
+
+    def __init__(self, workspace):
+        super().__init__()
+        self.setObjectName("page")
+        self.workspace = workspace
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(16)
+        root.addLayout(page_header("Settings", "DETECTOR PARAMETERS // SAVED TO settings.json"))
+        root.addWidget(self._detector_card())
+        root.addWidget(self._display_card())
+        root.addStretch(1)
+
+    def _detector_card(self):
+        card, lay = make_card("Detector")
+        s = SETTINGS
+
+        def row(label, widget):
+            h = QHBoxLayout()
+            lbl = QLabel(label)
+            lbl.setObjectName("muted")
+            lbl.setMinimumWidth(260)
+            h.addWidget(lbl)
+            h.addWidget(widget, 1)
+            lay.addLayout(h)
+            return widget
+
+        self.pet_slider = QSlider(Qt.Horizontal)
+        self.pet_slider.setRange(10, 90)
+        self.pet_slider.setValue(int(s["pet_uptake_threshold"] * 100))
+        self.pet_lbl = QLabel(f"{s['pet_uptake_threshold']:.2f} × scan max")
+        self.pet_lbl.setObjectName("muted")
+        self.pet_slider.valueChanged.connect(
+            lambda v: self.pet_lbl.setText(f"{v / 100:.2f} × scan max"))
+        lay.addLayout(self._row_wrap("PET uptake threshold (× scan max)", self.pet_slider, self.pet_lbl))
+
+        self.ct_slider = QSlider(Qt.Horizontal)
+        self.ct_slider.setRange(70, 100)
+        self.ct_slider.setValue(int(s["ct_bone_threshold"] * 100))
+        self.ct_lbl = QLabel(f"{s['ct_bone_threshold']:.2f} normalised HU")
+        self.ct_lbl.setObjectName("muted")
+        self.ct_slider.valueChanged.connect(
+            lambda v: self.ct_lbl.setText(f"{v / 100:.2f} normalised HU"))
+        lay.addLayout(self._row_wrap("CT bone threshold", self.ct_slider, self.ct_lbl))
+
+        self.min_slider = QSlider(Qt.Horizontal)
+        self.min_slider.setRange(20, 1000)
+        self.min_slider.setValue(int(s["min_focus_voxels"]))
+        self.min_lbl = QLabel(f"{s['min_focus_voxels']} voxels")
+        self.min_lbl.setObjectName("muted")
+        self.min_slider.valueChanged.connect(lambda v: self.min_lbl.setText(f"{v} voxels"))
+        lay.addLayout(self._row_wrap("Minimum focus size", self.min_slider, self.min_lbl))
+
+        self.chk_brain = QCheckBox("Exclude dominant brain mass on PET")
+        self.chk_brain.setChecked(bool(s["exclude_dominant_mass"]))
+        lay.addWidget(self.chk_brain)
+        note = QLabel("Lower the PET threshold to include fainter uptake; raise the minimum "
+                      "focus size to suppress noise. Changes apply from the next segmentation run.")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        return card
+
+    def _row_wrap(self, label, slider, value_lbl):
+        h = QHBoxLayout()
+        lbl = QLabel(label)
+        lbl.setObjectName("muted")
+        lbl.setMinimumWidth(240)
+        h.addWidget(lbl, 0)
+        mid = QVBoxLayout()
+        mid.setSpacing(2)
+        mid.addWidget(slider)
+        mid.addWidget(value_lbl)
+        h.addLayout(mid, 1)
+        return h
+
+    def _display_card(self):
+        card, lay = make_card("Display")
+        h = QHBoxLayout()
+        lbl = QLabel("Default overlay opacity (%)")
+        lbl.setObjectName("muted")
+        lbl.setMinimumWidth(240)
+        self.op_slider = QSlider(Qt.Horizontal)
+        self.op_slider.setRange(0, 100)
+        self.op_slider.setValue(int(SETTINGS["overlay_opacity"]))
+        h.addWidget(lbl, 0)
+        h.addWidget(self.op_slider, 1)
+        lay.addLayout(h)
+        return card
+
+    def save(self):
+        SETTINGS.update({
+            "pet_uptake_threshold": self.pet_slider.value() / 100,
+            "ct_bone_threshold": self.ct_slider.value() / 100,
+            "min_focus_voxels": self.min_slider.value(),
+            "exclude_dominant_mass": self.chk_brain.isChecked(),
+            "overlay_opacity": self.op_slider.value(),
+        })
+        save_settings(SETTINGS)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1183,19 +1551,67 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
 
+        self.workspace = Workspace()
+        self.cases = CasesPage(self.workspace)
+        self.settings = SettingsPage(self.workspace)
+
         self.sidebar = Sidebar()
         self.stack = QStackedWidget()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setWidget(Workspace())
+        scroll.setWidget(self.workspace)
         self.stack.addWidget(scroll)
-        self.stack.addWidget(placeholder("No saved cases yet. Scans you segment will be listed here."))
-        self.stack.addWidget(placeholder("Model paths and display defaults will live here."))
-        self.sidebar.navigate.connect(self.stack.setCurrentIndex)
+        cscroll = QScrollArea()
+        cscroll.setWidgetResizable(True)
+        cscroll.setWidget(self.cases)
+        self.stack.addWidget(cscroll)
+        sscroll = QScrollArea()
+        sscroll.setWidgetResizable(True)
+        sscroll.setWidget(self.settings)
+        self.stack.addWidget(sscroll)
+        self.sidebar.navigate.connect(self._navigate)
 
         row.addWidget(self.sidebar)
         row.addWidget(self.stack, 1)
         self.setCentralWidget(root)
+
+    def _on_finished(self, mask):
+        self._save_case(mask)
+        self.workspace._finished(mask)
+
+    def _save_case(self, mask):
+        ws = self.workspace
+        if ws.vol is None or not mask.any():
+            return
+        try:
+            os.makedirs(CASES_DIR, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            name = ws.subtitle.text().replace("SCAN // ", "").replace(".nii.gz", "").replace(".nii", "")
+            folder = os.path.join(CASES_DIR, f"{stamp}_{name}"[:80])
+            os.makedirs(folder, exist_ok=True)
+            np.save(os.path.join(folder, "mask.npy"), mask)
+            cc = float(mask.sum()) * float(np.prod(ws.spacing)) / 1000.0
+            meta = {
+                "name": name,
+                "scan": name,
+                "scan_path": getattr(ws, "scan_path", "") or name,
+                "date": time.strftime("%Y-%m-%d %H:%M"),
+                "vol_cm3": cc,
+                "slices": int(mask.any(axis=(1, 2)).sum()),
+                "diam_mm": float(ws.m_diam.text() or 0),
+            }
+            with open(os.path.join(folder, "case.json"), "w") as f:
+                json.dump(meta, f, indent=2)
+            self.cases.refresh()
+        except Exception:
+            pass  # case saving must never break a segmentation
+
+    def _navigate(self, idx):
+        if idx == 1:
+            self.cases.refresh()
+        elif idx == 2:
+            self.settings.save()  # persist on every visit
+        self.stack.setCurrentIndex(idx)
 
     def showEvent(self, e):
         super().showEvent(e)
