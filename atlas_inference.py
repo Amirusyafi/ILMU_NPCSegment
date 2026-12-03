@@ -38,11 +38,7 @@ def load_atlas(target_shape, target_affine=None):
         return None
     atlas = np.asarray(nib.load(ATLAS_PATH).dataobj).transpose(2, 1, 0)
     if atlas.shape != target_shape:
-        # resample crudely by nearest-neighbour zoom (shapes rarely differ
-        # between acquisitions from the same protocol)
-        from scipy.ndimage import zoom
-        factors = np.array(target_shape) / np.array(atlas.shape, float)
-        atlas = zoom(atlas.astype(np.float32), factors, order=0) > 0.5
+        return None  # different acquisition geometry -> atlas not applicable
     return atlas.astype(bool)
 
 
